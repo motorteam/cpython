@@ -66,6 +66,9 @@ enum _PyTapeEffect {
     PY_TAPE_NET_CONNECT     = 20,
     PY_TAPE_NET_SEND        = 21,
     PY_TAPE_NET_RECV        = 22,
+    /* The readiness verdict from poll/select. We do not model fd readiness --
+     * only what the poll decided: ready, timed out, or failed. */
+    PY_TAPE_NET_SELECT      = 23,
     PY_TAPE_EFFECT_MAX
 };
 
@@ -191,6 +194,17 @@ PyAPI_FUNC(int)  _PyTape_Socket(int domain, int type, int protocol);
 PyAPI_FUNC(int)  _PyTape_Connect(int fd, const struct sockaddr *addr, socklen_t len);
 PyAPI_FUNC(Py_ssize_t) _PyTape_Send(int fd, const void *buf, size_t len, int flags);
 PyAPI_FUNC(Py_ssize_t) _PyTape_Recv(int fd, void *buf, size_t len, int flags);
+
+/*
+ * The verdict of a poll()/select() on a socket: 0 ready, 1 timed out, -1 error.
+ *
+ * sock.settimeout() puts a socket in non-blocking mode, so connect() returns
+ * EINPROGRESS and CPython waits here -- and settimeout is what every HTTP client
+ * does. There is no need to model *why* the fd became ready, only what the wait
+ * decided, so the verdict alone goes on the tape.
+ */
+PyAPI_FUNC(int) _PyTape_RecordSelect(int verdict);
+PyAPI_FUNC(int) _PyTape_ReplaySelect(void);
 
 /*
  * Imports are a runtime effect in Python, unlike Ruby (whose stdlib is compiled

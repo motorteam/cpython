@@ -62,6 +62,7 @@ static const char *const tape_effect_fqn[] = {
     "net.connect",
     "net.send",
     "net.recv",
+    "net.select",
 };
 
 /* Effect signatures, for the Signature column of --tape-inspect. Python is
@@ -92,6 +93,7 @@ static const char *const tape_effect_sig[] = {
     "(int, [[byte]]) -> int",       /* net.connect -- gather: the sockaddr */
     "(int, [[byte]]) -> int",       /* net.send    -- gather: the bytes sent */
     "(int, [[byte]]) -> int",       /* net.recv    -- scatter: the bytes received */
+    "() -> int",                    /* net.select  -- 0 ready, 1 timed out, -1 error */
 };
 
 /* ---- Growable byte buffer ------------------------------------------------ */
@@ -1272,6 +1274,23 @@ _PyTape_Recv(int fd, void *buf, size_t len, int flags)
     }
     errno = err;
     return ret;
+}
+
+int
+_PyTape_RecordSelect(int verdict)
+{
+    tape_entry *e = entry_begin(PY_TAPE_NET_SELECT);
+    if (e != NULL) {
+        put_result(e, verdict, errno);
+        entry_commit(e);
+    }
+    return verdict;
+}
+
+int
+_PyTape_ReplaySelect(void)
+{
+    return (int)take_result(tape_next(PY_TAPE_NET_SELECT));
 }
 
 /* ---- Effect: the environment ---------------------------------------------- */

@@ -848,8 +848,8 @@ internal_setblocking(PySocketSockObject *s, int block)
 }
 
 static int
-internal_select(PySocketSockObject *s, int writing, PyTime_t interval,
-                int connect)
+internal_select_impl(PySocketSockObject *s, int writing, PyTime_t interval,
+                     int connect)
 {
     int n;
 #ifdef HAVE_POLL
@@ -939,6 +939,23 @@ internal_select(PySocketSockObject *s, int writing, PyTime_t interval,
     if (n == 0)
         return 1;
     return 0;
+}
+
+/* The readiness wait is an effect: how long a socket took to become ready, or
+ * whether it timed out at all, is not a property of the program. Only the
+ * verdict matters, so only the verdict goes on the tape. */
+static int
+internal_select(PySocketSockObject *s, int writing, PyTime_t interval,
+                int connect)
+{
+    if (_PyTape_Replaying()) {
+        return _PyTape_ReplaySelect();
+    }
+    int verdict = internal_select_impl(s, writing, interval, connect);
+    if (_PyTape_Recording()) {
+        _PyTape_RecordSelect(verdict);
+    }
+    return verdict;
 }
 
 /* Call a socket function.
