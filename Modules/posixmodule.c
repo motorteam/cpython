@@ -5042,7 +5042,7 @@ _posix_listdir(path_t *path, PyObject *list)
         }
 
         Py_BEGIN_ALLOW_THREADS
-        dirp = opendir(name);
+        dirp = _PyTape_Opendir(name);
         Py_END_ALLOW_THREADS
     }
 
@@ -5064,7 +5064,7 @@ _posix_listdir(path_t *path, PyObject *list)
     for (;;) {
         errno = 0;
         Py_BEGIN_ALLOW_THREADS
-        ep = readdir(dirp);
+        ep = _PyTape_Readdir(dirp);
         Py_END_ALLOW_THREADS
         if (ep == NULL) {
             if (errno == 0) {
@@ -5102,7 +5102,7 @@ exit:
         if (fd > -1)
             rewinddir(dirp);
 #endif
-        closedir(dirp);
+        _PyTape_Closedir(dirp);
         Py_END_ALLOW_THREADS
     }
 
@@ -16927,7 +16927,7 @@ ScandirIterator_closedir(ScandirIterator *iterator)
         rewinddir(dirp);
     }
 #endif
-    closedir(dirp);
+    _PyTape_Closedir(dirp);
     Py_END_ALLOW_THREADS
     return;
 }
@@ -16948,7 +16948,7 @@ ScandirIterator_iternext(PyObject *op)
     while (1) {
         errno = 0;
         Py_BEGIN_ALLOW_THREADS
-        direntp = readdir(iterator->dirp);
+        direntp = _PyTape_Readdir(iterator->dirp);
         Py_END_ALLOW_THREADS
 
         if (!direntp) {
@@ -17170,7 +17170,7 @@ os_scandir_impl(PyObject *module, path_t *path)
             path_str = ".";
 
         Py_BEGIN_ALLOW_THREADS
-        iterator->dirp = opendir(path_str);
+        iterator->dirp = _PyTape_Opendir(path_str);
         Py_END_ALLOW_THREADS
     }
 

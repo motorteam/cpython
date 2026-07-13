@@ -917,6 +917,11 @@ pymain_exit_error(PyStatus status)
  * stdout's buffering from the real isatty(). The Ruby port hit exactly this and
  * it silently reshaped every write on the tape; see _PyTape_ReconcileStdioTty.
  */
+typedef struct {
+    char *ptr;
+    size_t len;
+} tape_buf_t;
+
 static const wchar_t *
 tape_xoption(const PyConfig *config, const wchar_t *name)
 {
@@ -1000,6 +1005,87 @@ tape_reconcile_stdio(void)
     Py_DECREF(meth);
 }
 
+/*
+ * Snapshot the environment onto the tape (or restore it from one).
+ *
+ * os.environ is a dict built once during interpreter startup -- long before the
+ * tape is armed -- so there is no per-read chokepoint to hook. Capture it whole
+ * at arm time instead, and on replay overwrite the dict with what the recording
+ * saw. That is the same shape as tape_reconcile_stdio.
+ *
+ * Serialized as NUL-terminated "KEY=VALUE" records, which is what environ itself
+ * looks like.
+ */
+static void
+tape_reconcile_env(void)
+{
+    if (!_PyTape_ACTIVE()) {
+        return;
+    }
+
+    PyObject *os_mod = PyImport_ImportModule("os");
+    if (os_mod == NULL) {
+        PyErr_Clear();
+        return;
+    }
+    PyObject *env = PyObject_GetAttrString(os_mod, "environ");
+    Py_DECREF(os_mod);
+    if (env == NULL) {
+        PyErr_Clear();
+        return;
+    }
+
+    if (_PyTape_Replaying()) {
+        size_t len = 0;
+        const char *blob = _PyTape_ReplayEnv(&len);
+
+        /* Rebuild os.environ from the recording. Mutating the mapping also calls
+         * putenv, so the C environ follows along. */
+        PyObject *clear = PyObject_CallMethod(env, "clear", NULL);
+        Py_XDECREF(clear);
+        for (size_t i = 0; i < len; ) {
+            const char *rec = blob + i;
+            size_t rlen = strlen(rec);
+            const char *eq = strchr(rec, '=');
+            if (eq != NULL) {
+                PyObject *k = PyUnicode_DecodeFSDefaultAndSize(rec, (Py_ssize_t)(eq - rec));
+                PyObject *v = PyUnicode_DecodeFSDefault(eq + 1);
+                if (k != NULL && v != NULL) {
+                    if (PyObject_SetItem(env, k, v) < 0) {
+                        PyErr_Clear();
+                    }
+                }
+                Py_XDECREF(k);
+                Py_XDECREF(v);
+            }
+            i += rlen + 1;
+        }
+    }
+    else {
+        tape_buf_t blob = {0};
+        extern char **environ;
+        for (char **e = environ; e != NULL && *e != NULL; e++) {
+            size_t n = strlen(*e) + 1;   /* include the NUL as the separator */
+            char *grown = PyMem_RawRealloc(blob.ptr, blob.len + n);
+            if (grown == NULL) {
+                PyMem_RawFree(blob.ptr);
+                Py_DECREF(env);
+                return;
+            }
+            blob.ptr = grown;
+            memcpy(blob.ptr + blob.len, *e, n);
+            blob.len += n;
+        }
+        _PyTape_RecordEnv(blob.ptr, blob.len);
+        PyMem_RawFree(blob.ptr);
+    }
+
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+    }
+    Py_DECREF(env);
+}
+
 static void
 tape_init(void)
 {
@@ -1032,6 +1118,7 @@ tape_init(void)
     }
 
     tape_reconcile_stdio();
+    tape_reconcile_env();
 
     if (tview != NULL) {
         _PyTapeView_Enable();

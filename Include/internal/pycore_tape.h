@@ -50,6 +50,15 @@ enum _PyTapeEffect {
     PY_TAPE_FS_FSTAT        = 11,
     PY_TAPE_FS_ISATTY       = 12,
     PY_TAPE_FS_LSEEK        = 13,
+    /* Directory iteration. readdir returns entries in raw filesystem order --
+     * no sort -- so it is nondeterministic across machines and across any change
+     * to the directory. And without it on the tape, a program that lists a
+     * directory cannot be replayed once the directory is gone. */
+    PY_TAPE_FS_OPENDIR      = 14,
+    PY_TAPE_FS_READDIR      = 15,
+    PY_TAPE_FS_CLOSEDIR     = 16,
+    /* The environment, snapshotted once when the tape is armed. */
+    PY_TAPE_ENV_SNAPSHOT    = 17,
     PY_TAPE_EFFECT_MAX
 };
 
@@ -129,6 +138,30 @@ extern int _PyTape_Fstat(int fd, struct stat *st);
 extern int _PyTape_Stat(const char *path, struct stat *st);
 extern int _PyTape_Lstat(const char *path, struct stat *st);
 extern off_t _PyTape_Lseek(int fd, off_t offset, int whence);
+
+/*
+ * Directory iteration.
+ *
+ * On replay _PyTape_Opendir hands back a real DIR* (on "/") so that closedir and
+ * friends stay valid, exactly as _PyTape_Open hands back a real fd on /dev/null.
+ * The real handle is never actually read: every entry comes off the tape.
+ *
+ * _PyTape_Readdir returns a pointer to a static dirent, which is readdir's own
+ * contract -- callers copy d_name immediately.
+ */
+#include <dirent.h>
+extern DIR *_PyTape_Opendir(const char *path);
+extern struct dirent *_PyTape_Readdir(DIR *dirp);
+extern int _PyTape_Closedir(DIR *dirp);
+
+/*
+ * The environment, captured once when the tape is armed rather than at each
+ * read: os.environ is a dict snapshotted during interpreter startup, long before
+ * the tape exists, so there is no per-read chokepoint to hook. Replay overwrites
+ * the dict with what the recording saw.
+ */
+extern void _PyTape_RecordEnv(const char *blob, size_t len);
+extern const char *_PyTape_ReplayEnv(size_t *len);
 
 /*
  * Imports are a runtime effect in Python, unlike Ruby (whose stdlib is compiled

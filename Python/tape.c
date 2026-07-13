@@ -53,6 +53,10 @@ static const char *const tape_effect_fqn[] = {
     "fs.fstat",
     "fs.isatty",
     "fs.lseek",
+    "fs.opendir",
+    "fs.readdir",
+    "fs.closedir",
+    "env.snapshot",
 };
 
 /* Effect signatures, for the Signature column of --tape-inspect. Python is
@@ -74,6 +78,10 @@ static const char *const tape_effect_sig[] = {
     "(int, [[byte]]) -> int",       /* fs.fstat      -- scatter: struct stat */
     "(int) -> bool",                /* fs.isatty */
     "(int, int) -> int",            /* fs.lseek */
+    "([[byte]]) -> int",            /* fs.opendir  -- gather: the path */
+    "() -> [[byte]]",               /* fs.readdir  -- scatter: the entry name */
+    "() -> int",                    /* fs.closedir */
+    "() -> [[byte]]",               /* env.snapshot -- scatter: the whole environ */
 };
 
 /* ---- Growable byte buffer ------------------------------------------------ */
@@ -893,6 +901,143 @@ int _PyTape_Fstat(int fd, struct stat *st)
     return tape_stat(PY_TAPE_FS_FSTAT, NULL, fd, st, call_fstat);
 }
 
+/* ---- Effect: directory iteration ------------------------------------------ */
+
+#include <dirent.h>
+
+DIR *
+_PyTape_Opendir(const char *path)
+{
+    if (_PyTape_Replaying()) {
+        const tape_entry *e = tape_next(PY_TAPE_FS_OPENDIR);
+        check_path_diverged(e, path);
+        int64_t ret = take_result(e);
+        if (ret != 0) {
+            return NULL;   /* the recorded opendir failed; errno is restored */
+        }
+        /* A real handle, so closedir() stays valid. Never actually read: every
+         * entry is served from the tape below. */
+        DIR *real = opendir("/");
+        if (real == NULL) {
+            tape_diverged("replay could not open \"/\": %s", strerror(errno));
+        }
+        return real;
+    }
+
+    DIR *dirp = opendir(path);
+    int err = errno;
+
+    if (_PyTape_Recording()) {
+        tape_entry *e = entry_begin(PY_TAPE_FS_OPENDIR);
+        if (e != NULL) {
+            entry_iov(e, 0, path, strlen(path));
+            put_result(e, dirp == NULL ? -1 : 0, err);
+            entry_commit(e);
+        }
+    }
+    errno = err;
+    return dirp;
+}
+
+struct dirent *
+_PyTape_Readdir(DIR *dirp)
+{
+    /* readdir's contract is that it returns a pointer into storage it owns and
+     * the caller copies d_name at once -- so a static is exactly right here. */
+    static struct dirent slot;
+
+    if (_PyTape_Replaying()) {
+        const tape_entry *e = tape_next(PY_TAPE_FS_READDIR);
+        int64_t ret = take_result(e);
+        if (ret != 0) {
+            return NULL;   /* end of directory, or a recorded error */
+        }
+        const tape_iov *iov = entry_find_iov(e, 0);
+        memset(&slot, 0, sizeof(slot));
+        if (iov != NULL) {
+            size_t n = iov->bytes.len;
+            if (n >= sizeof(slot.d_name)) {
+                n = sizeof(slot.d_name) - 1;
+            }
+            memcpy(slot.d_name, iov->bytes.ptr, n);
+            slot.d_name[n] = '\0';
+        }
+        if (e->args.len >= 4) {
+            slot.d_type = (unsigned char)get_u32(e->args.ptr);
+        }
+        return &slot;
+    }
+
+    errno = 0;
+    struct dirent *ep = readdir(dirp);
+    int err = errno;
+
+    if (_PyTape_Recording()) {
+        tape_entry *e = entry_begin(PY_TAPE_FS_READDIR);
+        if (e != NULL) {
+            put_u32(&e->args, ep ? (uint32_t)ep->d_type : 0);
+            if (ep != NULL) {
+                entry_iov(e, 0, ep->d_name, strlen(ep->d_name));
+            }
+            put_result(e, ep == NULL ? -1 : 0, err);
+            entry_commit(e);
+        }
+    }
+    errno = err;
+    return ep;
+}
+
+int
+_PyTape_Closedir(DIR *dirp)
+{
+    if (_PyTape_Replaying()) {
+        /* Really close the "/" handle _PyTape_Opendir handed out, or we leak one
+         * per listing. The result still comes from the tape. */
+        closedir(dirp);
+        return (int)take_result(tape_next(PY_TAPE_FS_CLOSEDIR));
+    }
+
+    int ret = closedir(dirp);
+    int err = errno;
+
+    if (_PyTape_Recording()) {
+        tape_entry *e = entry_begin(PY_TAPE_FS_CLOSEDIR);
+        if (e != NULL) {
+            put_result(e, ret, err);
+            entry_commit(e);
+        }
+    }
+    errno = err;
+    return ret;
+}
+
+/* ---- Effect: the environment ---------------------------------------------- */
+
+void
+_PyTape_RecordEnv(const char *blob, size_t len)
+{
+    tape_entry *e = entry_begin(PY_TAPE_ENV_SNAPSHOT);
+    if (e == NULL) {
+        return;
+    }
+    entry_iov(e, 0, blob, len);
+    put_result(e, 0, 0);
+    entry_commit(e);
+}
+
+const char *
+_PyTape_ReplayEnv(size_t *len)
+{
+    const tape_entry *e = tape_next(PY_TAPE_ENV_SNAPSHOT);
+    const tape_iov *iov = entry_find_iov(e, 0);
+    if (iov == NULL) {
+        *len = 0;
+        return NULL;
+    }
+    *len = iov->bytes.len;
+    return (const char *)iov->bytes.ptr;
+}
+
 /* ---- Canonical addresses -------------------------------------------------- */
 
 /* Open-addressed pointer -> stand-in map. Only objects whose address is actually
@@ -1254,7 +1399,8 @@ path_effect_p(int func_index)
 {
     return func_index == PY_TAPE_FS_OPEN
         || func_index == PY_TAPE_FS_STAT
-        || func_index == PY_TAPE_FS_LSTAT;
+        || func_index == PY_TAPE_FS_LSTAT
+        || func_index == PY_TAPE_FS_OPENDIR;
 }
 
 static void
@@ -1277,6 +1423,13 @@ render_args(tape_buf *out, const tape_entry *e)
             sb_printf(out, "%u", (unsigned)get_u32(a));
         }
         break;
+      case PY_TAPE_FS_READDIR: {
+        const tape_iov *nm = entry_find_iov(e, 0);
+        if (nm != NULL) {
+            render_payload(out, nm->bytes.ptr, nm->bytes.len);
+        }
+        break;
+      }
       default:
         if (path_effect_p(e->func_index)) {
             /* The path is a gather arg, not a scalar; show it here rather than
