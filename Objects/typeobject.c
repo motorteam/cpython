@@ -2,6 +2,7 @@
 
 #include "Python.h"
 #include "pycore_abstract.h"      // _PySequence_IterSearch()
+#include "pycore_tape.h"          // _PyTape_CanonicalAddr()
 #include "pycore_call.h"          // _PyObject_VectorcallTstate()
 #include "pycore_code.h"          // CO_FAST_FREE
 #include "pycore_descrobject.h"   // _PyMember_GetOffset()
@@ -7489,11 +7490,18 @@ object_repr(PyObject *self)
         Py_XDECREF(mod);
         return NULL;
     }
+    /* The default repr prints the object's address, which is pure
+     * nondeterminism -- and in Python, print(obj) on a class without __str__ is
+     * routine, so it leaks straight into ordinary output. Under a tape, print a
+     * deterministic stand-in instead. */
+    const void *addr = _PyTape_ACTIVE()
+                     ? (const void *)_PyTape_CanonicalAddr(self)
+                     : (const void *)self;
     if (mod != NULL && !_PyUnicode_Equal(mod, &_Py_ID(builtins)))
-        rtn = PyUnicode_FromFormat("<%U.%U object at %p>", mod, name, self);
+        rtn = PyUnicode_FromFormat("<%U.%U object at %p>", mod, name, addr);
     else
         rtn = PyUnicode_FromFormat("<%s object at %p>",
-                                  type->tp_name, self);
+                                  type->tp_name, addr);
     Py_XDECREF(mod);
     Py_DECREF(name);
     return rtn;

@@ -13,6 +13,7 @@
 #include "pycore_pythonrun.h"     // _PyRun_AnyFile()
 #include "pycore_sysmodule.h"     // _PySys_FormatV()
 #include "pycore_tape.h"          // _PyTape_RecordTo()
+#include "pycore_tape_view.h"     // _PyTapeView_Enable()
 #include "pycore_tuple.h"         // _PyTuple_FromPair
 #include "pycore_unicodeobject.h" // _PyUnicode_Dedent()
 
@@ -940,6 +941,65 @@ tape_xoption_utf8(const PyConfig *config, const wchar_t *name)
     return _Py_EncodeLocaleRaw(w, NULL);
 }
 
+/*
+ * Make the std streams' buffering match the tape.
+ *
+ * CPython picks stdout's line-buffering from isatty() in create_stdio()
+ * (Python/pylifecycle.c: `line_buffering = (isatty || fd == stderr)`), and that
+ * runs during interpreter init -- long before the tape is armed. A terminal
+ * line-buffers, so every print() is its own write(2); a pipe block-buffers, so
+ * they coalesce. Two completely different write sequences from the same program.
+ *
+ * So a tape cut through a pipe would replay under a terminal and diverge on the
+ * very first write. The Ruby port hit exactly this (FMODE_TTY) and it cost a
+ * confusing afternoon; here it is handled on day one. Record the tty-ness of the
+ * three std descriptors, and on replay force stdout back to the buffering the
+ * recording saw.
+ *
+ * stderr is always line-buffered and stdin's line_buffering is meaningless, so
+ * stdout is the only stream whose buffering can reshape the tape.
+ */
+static void
+tape_reconcile_stdio(void)
+{
+    if (!_PyTape_ACTIVE()) {
+        return;
+    }
+
+    /* Under recording this reads the real isatty and writes it to the tape;
+     * under replay it serves the recorded answer. */
+    int tty_stdout = 0;
+    for (int fd = 0; fd < 3; fd++) {
+        int tty = _PyTape_Isatty(fd);
+        if (fd == 1) {
+            tty_stdout = tty;
+        }
+    }
+
+    PyObject *out = PySys_GetObject("stdout");   /* borrowed */
+    if (out == NULL || out == Py_None) {
+        return;
+    }
+    PyObject *meth = PyObject_GetAttrString(out, "reconfigure");
+    if (meth == NULL) {
+        PyErr_Clear();
+        return;
+    }
+    PyObject *args = PyTuple_New(0);
+    PyObject *kw = PyDict_New();
+    if (args != NULL && kw != NULL) {
+        PyDict_SetItemString(kw, "line_buffering", tty_stdout ? Py_True : Py_False);
+        PyObject *res = PyObject_Call(meth, args, kw);
+        Py_XDECREF(res);
+    }
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+    }
+    Py_XDECREF(args);
+    Py_XDECREF(kw);
+    Py_DECREF(meth);
+}
+
 static void
 tape_init(void)
 {
@@ -953,6 +1013,12 @@ tape_init(void)
 
     char *record = tape_xoption_utf8(config, L"tape_record");
     char *replay = tape_xoption_utf8(config, L"tape_replay");
+    char *tview  = tape_xoption_utf8(config, L"tape_view");
+
+    /* -X tape_view is a replay that also builds a call tree, then renders it. */
+    if (tview != NULL) {
+        replay = tview;
+    }
 
     if (record != NULL && replay != NULL) {
         fprintf(stderr, "[tape] -X tape_record and -X tape_replay are mutually exclusive\n");
@@ -963,6 +1029,12 @@ tape_init(void)
     }
     if (replay != NULL) {
         _PyTape_ReplayFrom(replay);
+    }
+
+    tape_reconcile_stdio();
+
+    if (tview != NULL) {
+        _PyTapeView_Enable();
     }
 }
 
@@ -977,9 +1049,14 @@ Py_RunMain(void)
 
     pymain_run_python(&exitcode);
 
+    /* The program is done, so the call tree is complete. Stop tracing before
+     * anything else: the hook reads locals off live frames. */
+    _PyTapeView_Stop();
+
     /* Seal before finalization: the interpreter is still fully alive and user
      * code has finished. */
     _PyTape_Finish(exitcode);
+    _PyTapeView_Show();
 
     if (Py_FinalizeEx() < 0) {
         /* Value unlikely to be confused with a non-error exit status or

@@ -142,6 +142,26 @@ extern int  _PyTape_IsCodeFd(int fd);
 extern void _PyTape_PushImport(void);
 extern void _PyTape_PopImport(void);
 
+/*
+ * A deterministic stand-in for an object's address.
+ *
+ * CPython's id() is the raw pointer (PyLong_FromVoidPtr, bltinmodule.c) and the
+ * default repr prints it ("<Foo object at %p>", typeobject.c). Both move with
+ * ASLR and allocation history, so under a tape they are pure nondeterminism --
+ * and unlike Ruby (whose object_id is a monotonic counter) this leaks into
+ * ordinary output: print(obj) on a class without __str__ is completely routine.
+ *
+ * So under a tape, hand out a sequential stand-in instead: the first address
+ * asked about gets one, the second another, and the same address always gets the
+ * same one. Allocation order is deterministic (CPython is refcounted), so the
+ * order these are *requested* in is deterministic too, and replay reproduces
+ * them exactly.
+ *
+ * Values are spaced like real addresses (16-byte aligned, high base) so a repr
+ * still reads like a repr.
+ */
+extern uintptr_t _PyTape_CanonicalAddr(const void *ptr);
+
 #ifdef __cplusplus
 }
 #endif

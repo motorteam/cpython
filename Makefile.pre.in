@@ -509,6 +509,7 @@ PYTHON_OBJS=	\
 		Python/symtable.o \
 		Python/sysmodule.o \
 		Python/tape.o \
+		Python/tape_view.o \
 		Python/thread.o \
 		Python/traceback.o \
 		Python/tracemalloc.o \

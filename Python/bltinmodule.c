@@ -2,6 +2,7 @@
 
 #include "Python.h"
 #include "pycore_ast.h"           // _PyAST_Validate()
+#include "pycore_tape.h"          // _PyTape_ACTIVE()
 #include "pycore_call.h"          // _PyObject_CallNoArgs()
 #include "pycore_cell.h"          // PyCell_GetRef()
 #include "pycore_ceval.h"         // _PyEval_Vector()
@@ -1424,7 +1425,10 @@ static PyObject *
 builtin_id_impl(PyModuleDef *self, PyObject *v)
 /*[clinic end generated code: output=4908a6782ed343e9 input=5a534136419631f4]*/
 {
-    PyObject *id = PyLong_FromVoidPtr(v);
+    /* Under a tape, id() must not be the raw address -- see _PyTape_CanonicalAddr. */
+    PyObject *id = _PyTape_ACTIVE()
+                 ? PyLong_FromUnsignedLongLong((unsigned long long)_PyTape_CanonicalAddr(v))
+                 : PyLong_FromVoidPtr(v);
 
     if (id && PySys_Audit("builtins.id", "O", id) < 0) {
         Py_DECREF(id);
@@ -2491,6 +2495,24 @@ builtin_input_impl(PyObject *module, PyObject *prompt)
                 goto error;
             tty = fd == fileno(stdout) && isatty(fd);
         }
+    }
+
+    /*
+     * Under a tape, never take the readline path.
+     *
+     * PyOS_Readline reads through C stdio -- PyOS_StdioReadline calls fgets() on
+     * a FILE*, and GNU readline is worse -- so the keystrokes never pass through
+     * _Py_read and never reach the tape. A tape recorded at a terminal would
+     * therefore contain no keyboard input at all, and replaying it would silently
+     * re-prompt the real keyboard: the exact opposite of hermetic.
+     *
+     * The plain path below reads via sys.stdin.readline(), which goes through
+     * _Py_read and is captured. The cost is line-editing during a recording
+     * session -- and readline's history and editing are not reproducible anyway,
+     * so there was never anything there to record.
+     */
+    if (_PyTape_ACTIVE()) {
+        tty = 0;
     }
 
     /* If we're interactive, use (GNU) readline */

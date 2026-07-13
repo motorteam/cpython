@@ -873,6 +873,78 @@ int _PyTape_Fstat(int fd, struct stat *st)
     return tape_stat(PY_TAPE_FS_FSTAT, NULL, fd, st, call_fstat);
 }
 
+/* ---- Canonical addresses -------------------------------------------------- */
+
+/* Open-addressed pointer -> stand-in map. Only objects whose address is actually
+ * observed (id() or a default repr) ever land here, so it stays small. */
+typedef struct {
+    uintptr_t key;      /* 0 = empty */
+    uintptr_t value;
+} addr_slot;
+
+static struct {
+    addr_slot *slots;
+    size_t cap;         /* always a power of two */
+    size_t len;
+    size_t next;        /* the next stand-in to hand out */
+} addrs;
+
+#define TAPE_ADDR_BASE 0x7f0000000000ULL   /* looks like a real heap address */
+#define TAPE_ADDR_STEP 16                  /* CPython ids are 16-byte aligned */
+
+static void
+addrs_grow(void)
+{
+    size_t cap = addrs.cap ? addrs.cap * 2 : 1024;
+    addr_slot *slots = PyMem_RawCalloc(cap, sizeof(addr_slot));
+    if (slots == NULL) {
+        Py_FatalError("tape: out of memory");
+    }
+    for (size_t i = 0; i < addrs.cap; i++) {
+        if (addrs.slots[i].key == 0) {
+            continue;
+        }
+        size_t j = (size_t)(addrs.slots[i].key >> 4) & (cap - 1);
+        while (slots[j].key != 0) {
+            j = (j + 1) & (cap - 1);
+        }
+        slots[j] = addrs.slots[i];
+    }
+    PyMem_RawFree(addrs.slots);
+    addrs.slots = slots;
+    addrs.cap = cap;
+}
+
+uintptr_t
+_PyTape_CanonicalAddr(const void *ptr)
+{
+    uintptr_t key = (uintptr_t)ptr;
+    if (key == 0) {
+        return 0;
+    }
+    if (addrs.len * 2 >= addrs.cap) {
+        addrs_grow();
+    }
+
+    size_t i = (size_t)(key >> 4) & (addrs.cap - 1);
+    while (addrs.slots[i].key != 0) {
+        if (addrs.slots[i].key == key) {
+            return addrs.slots[i].value;
+        }
+        i = (i + 1) & (addrs.cap - 1);
+    }
+
+    /* First sighting. Note we never evict: if CPython reuses a freed address, the
+     * new object gets the old stand-in -- which is exactly what CPython itself
+     * does with real addresses, so the semantics match. */
+    uintptr_t value = (uintptr_t)(TAPE_ADDR_BASE + addrs.next * TAPE_ADDR_STEP);
+    addrs.next++;
+    addrs.slots[i].key = key;
+    addrs.slots[i].value = value;
+    addrs.len++;
+    return value;
+}
+
 /* ---- Encode -------------------------------------------------------------- */
 
 static int64_t
