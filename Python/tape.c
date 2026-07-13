@@ -230,13 +230,27 @@ static struct {
 int
 _PyTape_Recording(void)
 {
-    return tape.recording && !tape.dropped && tape.import_depth == 0;
+    return _PyTape_RecordingRaw() && tape.import_depth == 0;
 }
 
 int
 _PyTape_Replaying(void)
 {
-    return tape.replaying && tape.import_depth == 0;
+    return _PyTape_ReplayingRaw() && tape.import_depth == 0;
+}
+
+/* See the comment in pycore_tape.h: the pause is about the module-finding
+ * machinery, and some effects are never part of that. */
+int
+_PyTape_RecordingRaw(void)
+{
+    return tape.recording && !tape.dropped;
+}
+
+int
+_PyTape_ReplayingRaw(void)
+{
+    return tape.replaying;
 }
 
 void
@@ -286,11 +300,17 @@ tape_discard(void)
     fprintf(stderr, "[tape] exceeded %d bytes; recording dropped\n", TAPE_CEILING_BYTES);
 }
 
-/* Start an entry, or NULL if the tape has been dropped. */
+/* Start an entry, or NULL if the tape has been dropped.
+ *
+ * The *raw* predicate: whether an effect is paused during an import is the
+ * chokepoint's decision, not the recorder's. Checking the paused predicate here
+ * too would silently veto an entry a chokepoint had deliberately asked for --
+ * which is exactly how the urandom read that seeds `import random` went missing.
+ */
 static tape_entry *
 entry_begin(int func_index)
 {
-    if (!_PyTape_Recording()) {
+    if (!_PyTape_RecordingRaw()) {
         return NULL;
     }
     if (tape.n_entries == tape.cap_entries) {

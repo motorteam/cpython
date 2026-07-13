@@ -998,13 +998,14 @@ py_get_system_clock(PyTime_t *tp, _Py_clock_info_t *info, int raise_exc)
     if (HAVE_CLOCK_GETTIME_RUNTIME) {
 #endif
 
-    if (_PyTape_Replaying()) {
+    /* Raw, not paused: a module can read the time at import and keep it. */
+    if (_PyTape_ReplayingRaw()) {
         _PyTape_ReplayClock(PY_TAPE_CLOCK_REALTIME, &ts);
         err = 0;
     }
     else {
         err = clock_gettime(CLOCK_REALTIME, &ts);
-        if (!err && _PyTape_Recording()) {
+        if (!err && _PyTape_RecordingRaw()) {
             _PyTape_RecordClock(PY_TAPE_CLOCK_REALTIME, &ts);
         }
     }
@@ -1287,15 +1288,15 @@ py_get_monotonic_clock(PyTime_t *tp, _Py_clock_info_t *info, int raise_exc)
      * Windows perf counter...). On replay the underlying clock read above still
      * runs, but its result is discarded: reading a clock has no observable
      * effect, and the program only ever sees the taped value. */
-    if (_PyTape_ACTIVE()) {
+    if (_PyTape_RecordingRaw() || _PyTape_ReplayingRaw()) {
         struct timespec mono;
         mono.tv_sec  = (time_t)(*tp / 1000000000);
         mono.tv_nsec = (long)(*tp % 1000000000);
-        if (_PyTape_Replaying()) {
+        if (_PyTape_ReplayingRaw()) {
             _PyTape_ReplayClock(PY_TAPE_CLOCK_MONOTONIC, &mono);
             *tp = (PyTime_t)mono.tv_sec * 1000000000 + mono.tv_nsec;
         }
-        else if (_PyTape_Recording()) {
+        else {
             _PyTape_RecordClock(PY_TAPE_CLOCK_MONOTONIC, &mono);
         }
     }

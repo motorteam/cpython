@@ -529,11 +529,13 @@ pyurandom_impl(void *buffer, Py_ssize_t size, int blocking, int raise)
 static int
 pyurandom(void *buffer, Py_ssize_t size, int blocking, int raise)
 {
-    if (_PyTape_Replaying()) {
+    /* Raw, not paused: `import random` seeds the module-level PRNG from here, and
+     * that one read decides the program's whole random stream. */
+    if (_PyTape_ReplayingRaw()) {
         return _PyTape_ReplayRandom(buffer, (size_t)size);
     }
     int ret = pyurandom_impl(buffer, size, blocking, raise);
-    if (_PyTape_Recording()) {
+    if (_PyTape_RecordingRaw()) {
         _PyTape_RecordRandom(buffer, (size_t)size, ret);
     }
     return ret;

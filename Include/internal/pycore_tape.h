@@ -63,6 +63,29 @@ enum _PyTapeAction {
 extern int _PyTape_Recording(void);
 extern int _PyTape_Replaying(void);
 
+/*
+ * As above, but ignoring the import pause.
+ *
+ * The pause exists to keep the module-finding machinery off the tape -- the stat
+ * of every sys.path entry, the open of a .pyc. But some effects are never
+ * "loading the program", and pausing them does not omit noise, it omits state
+ * the program goes on to depend on:
+ *
+ *   - Entropy. `import random` auto-seeds the module-level Random() from
+ *     urandom, and that single read determines the program's entire random
+ *     stream. Pause it and a program that never calls random.seed() cannot be
+ *     replayed at all.
+ *
+ *   - The clock. A module can read the time at import and hold on to it.
+ *
+ *   - Reads and writes on a *data* fd. A module's top-level code printing a
+ *     warning, or reading a config file, is the program behaving -- not the
+ *     interpreter loading it. (Reads of *code* are still excluded, by the code-fd
+ *     tag, which is the right mechanism for that.)
+ */
+extern int _PyTape_RecordingRaw(void);
+extern int _PyTape_ReplayingRaw(void);
+
 /* True if a tape is active at all. Chokepoints test this first, so an untaped
  * run pays one predictable branch and nothing else. */
 #define _PyTape_ACTIVE() (_PyTape_Recording() || _PyTape_Replaying())
