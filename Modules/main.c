@@ -12,6 +12,7 @@
 #include "pycore_pystate.h"       // _PyInterpreterState_GET()
 #include "pycore_pythonrun.h"     // _PyRun_AnyFile()
 #include "pycore_sysmodule.h"     // _PySys_FormatV()
+#include "pycore_tape.h"          // _PyTape_RecordTo()
 #include "pycore_tuple.h"         // _PyTuple_FromPair
 #include "pycore_unicodeobject.h" // _PyUnicode_Dedent()
 
@@ -442,8 +443,15 @@ pymain_run_file_obj(PyObject *filename, int skip_source_first_line)
         return pymain_exit_err_print();
     }
 
+    /* Opening and stat'ing the script is the interpreter loading the program,
+     * not the program running. Keep it off the tape -- otherwise a tape is
+     * coupled to the script's own filename, and renaming the file reads as a
+     * divergence. Unpaused just before the program actually runs, below. */
+    _PyTape_PushImport();
+
     FILE *fp = Py_fopen(filename, "rb");
     if (fp == NULL) {
+        _PyTape_PopImport();
         pymain_error_format("can't open file %R:", filename);
         pymain_exit_err_print();
         return 2;
@@ -462,6 +470,7 @@ pymain_run_file_obj(PyObject *filename, int skip_source_first_line)
 
     struct _Py_stat_struct sb;
     if (_Py_fstat_noraise(fileno(fp), &sb) == 0 && S_ISDIR(sb.st_mode)) {
+        _PyTape_PopImport();
         pymain_error_format("%R is a directory, cannot continue",
                             filename);
         fclose(fp);
@@ -469,9 +478,13 @@ pymain_run_file_obj(PyObject *filename, int skip_source_first_line)
     }
 
     if (pymain_check_signals() < 0) {
+        _PyTape_PopImport();
         fclose(fp);
         return pymain_exit_err_print();
     }
+
+    /* The program starts here. */
+    _PyTape_PopImport();
 
     /* _PyRun_AnyFile(closeit=1) calls fclose(fp) before running code */
     PyCompilerFlags cf = _PyCompilerFlags_INIT;
@@ -752,6 +765,10 @@ pymain_run_python(int *exitcode)
     int set_running_main = 0;
 
     PyObject *main_importer_path = NULL;
+
+    /* Paused until the program actually starts -- see the pop below. */
+    _PyTape_PushImport();
+
     PyInterpreterState *interp = _PyInterpreterState_GET();
     /* pymain_repl() and pymain_run_stdin() modify the config */
     PyConfig *config = (PyConfig*)_PyInterpreterState_GetConfig(interp);
@@ -790,6 +807,11 @@ pymain_run_python(int *exitcode)
     if (pymain_check_signals() < 0) {
         goto error;
     }
+
+    /* Everything above -- the path-importer probe, sys.path[0], the header -- is
+     * the interpreter getting ready to run the program. Only what follows is the
+     * program. */
+    _PyTape_PopImport();
 
     if (config->run_command) {
         *exitcode = pymain_run_command(config->run_command);
@@ -881,6 +903,69 @@ pymain_exit_error(PyStatus status)
 }
 
 
+
+/*
+ * Arm the tape from `-X tape_record=PATH` / `-X tape_replay=PATH`.
+ *
+ * Called at the top of Py_RunMain: after the interpreter is fully initialized
+ * but before a line of user code runs. That keeps interpreter startup -- the
+ * path calculation, the encodings import, site.py -- off the tape, so a tape
+ * carries the program's behavior and not CPython's.
+ *
+ * The cost of arming this late is that create_stdio() has already picked
+ * stdout's buffering from the real isatty(). The Ruby port hit exactly this and
+ * it silently reshaped every write on the tape; see _PyTape_ReconcileStdioTty.
+ */
+static const wchar_t *
+tape_xoption(const PyConfig *config, const wchar_t *name)
+{
+    size_t nlen = wcslen(name);
+    for (Py_ssize_t i = 0; i < config->xoptions.length; i++) {
+        const wchar_t *opt = config->xoptions.items[i];
+        if (wcsncmp(opt, name, nlen) == 0 && opt[nlen] == L'=') {
+            return opt + nlen + 1;
+        }
+    }
+    return NULL;
+}
+
+/* The tape API is byte-oriented; -X values are wide. */
+static char *
+tape_xoption_utf8(const PyConfig *config, const wchar_t *name)
+{
+    const wchar_t *w = tape_xoption(config, name);
+    if (w == NULL) {
+        return NULL;
+    }
+    return _Py_EncodeLocaleRaw(w, NULL);
+}
+
+static void
+tape_init(void)
+{
+    const PyConfig *config = _Py_GetConfig();
+
+    char *inspect = tape_xoption_utf8(config, L"tape_inspect");
+    if (inspect != NULL) {
+        _PyTape_Inspect(inspect);   /* static read; nothing is executed */
+        exit(EXIT_SUCCESS);
+    }
+
+    char *record = tape_xoption_utf8(config, L"tape_record");
+    char *replay = tape_xoption_utf8(config, L"tape_replay");
+
+    if (record != NULL && replay != NULL) {
+        fprintf(stderr, "[tape] -X tape_record and -X tape_replay are mutually exclusive\n");
+        exit(EXIT_FAILURE);
+    }
+    if (record != NULL) {
+        _PyTape_RecordTo(record);
+    }
+    if (replay != NULL) {
+        _PyTape_ReplayFrom(replay);
+    }
+}
+
 int
 Py_RunMain(void)
 {
@@ -888,7 +973,13 @@ Py_RunMain(void)
 
     _PyRuntime.signals.unhandled_keyboard_interrupt = 0;
 
+    tape_init();
+
     pymain_run_python(&exitcode);
+
+    /* Seal before finalization: the interpreter is still fully alive and user
+     * code has finished. */
+    _PyTape_Finish(exitcode);
 
     if (Py_FinalizeEx() < 0) {
         /* Value unlikely to be confused with a non-error exit status or

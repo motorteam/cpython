@@ -2,6 +2,7 @@
 
 #include "Python.h"
 #include "pycore_audit.h"         // _PySys_Audit()
+#include "pycore_tape.h"          // _PyTape_PushImport()
 #include "pycore_ceval.h"
 #include "pycore_critical_section.h"  // Py_BEGIN_CRITICAL_SECTION()
 #include "pycore_dict.h"          // _PyDict_Contains_KnownHash()
@@ -4130,8 +4131,12 @@ import_find_and_load(PyThreadState *tstate, PyObject *abs_name)
     if (PyDTrace_IMPORT_FIND_LOAD_START_ENABLED())
         PyDTrace_IMPORT_FIND_LOAD_START(PyUnicode_AsUTF8(abs_name));
 
+    /* Finding and loading a module is not the program's behavior -- it is how the
+     * program gets loaded. Keep its filesystem probing off the tape. */
+    _PyTape_PushImport();
     mod = PyObject_CallMethodObjArgs(IMPORTLIB(interp), &_Py_ID(_find_and_load),
                                      abs_name, IMPORT_FUNC(interp), NULL);
+    _PyTape_PopImport();
 
     if (PyDTrace_IMPORT_FIND_LOAD_DONE_ENABLED())
         PyDTrace_IMPORT_FIND_LOAD_DONE(PyUnicode_AsUTF8(abs_name),

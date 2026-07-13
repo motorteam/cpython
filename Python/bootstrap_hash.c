@@ -1,5 +1,6 @@
 #include "Python.h"
 #include "pycore_fileutils.h"     // _Py_fstat_noraise()
+#include "pycore_tape.h"          // _PyTape_RecordRandom()
 #include "pycore_initconfig.h"
 #include "pycore_pyhash.h"        // _Py_HashSecret_t
 #include "pycore_pylifecycle.h"   // _PyOS_URandomNonblock()
@@ -475,7 +476,7 @@ lcg_urandom(unsigned int x0, unsigned char *buffer, size_t size)
    - Don't release the GIL to call functions.
 */
 static int
-pyurandom(void *buffer, Py_ssize_t size, int blocking, int raise)
+pyurandom_impl(void *buffer, Py_ssize_t size, int blocking, int raise)
 {
 #if defined(PY_GETRANDOM) || defined(PY_GETENTROPY)
     int res;
@@ -517,6 +518,25 @@ pyurandom(void *buffer, Py_ssize_t size, int blocking, int raise)
 
     return dev_urandom(buffer, size, raise);
 #endif
+}
+
+/*
+ * The single entropy funnel: every OS random byte the interpreter ever sees
+ * comes through here -- os.urandom, random's seeding, and the hash secret.
+ * Wrapping it (rather than each of pyurandom_impl's four return paths) keeps the
+ * taping in one place.
+ */
+static int
+pyurandom(void *buffer, Py_ssize_t size, int blocking, int raise)
+{
+    if (_PyTape_Replaying()) {
+        return _PyTape_ReplayRandom(buffer, (size_t)size);
+    }
+    int ret = pyurandom_impl(buffer, size, blocking, raise);
+    if (_PyTape_Recording()) {
+        _PyTape_RecordRandom(buffer, (size_t)size, ret);
+    }
+    return ret;
 }
 
 /* Fill buffer with size pseudo-random bytes from the operating system random

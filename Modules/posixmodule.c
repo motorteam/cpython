@@ -15,6 +15,7 @@
 #  include "pycore_bitutils.h"    // _Py_popcount32()
 #endif
 #include "pycore_abstract.h"      // _PyNumber_Index()
+#include "pycore_tape.h"          // _PyTape_Stat()
 #include "pycore_call.h"          // _PyObject_CallNoArgs()
 #include "pycore_ceval.h"         // _PyEval_ReInitThreads()
 #include "pycore_fileutils.h"     // _Py_closerange()
@@ -405,9 +406,9 @@ extern char *ctermid_r(char *);
 #  define FSTAT _Py_fstat_noraise
 #  define STRUCT_STAT struct _Py_stat_struct
 #else
-#  define STAT stat
-#  define LSTAT lstat
-#  define FSTAT fstat
+#  define STAT _PyTape_Stat
+#  define LSTAT _PyTape_Lstat
+#  define FSTAT _PyTape_Fstat
 #  define STRUCT_STAT struct stat
 #endif
 

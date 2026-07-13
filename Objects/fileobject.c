@@ -2,6 +2,7 @@
 
 #include "Python.h"
 #include "pycore_call.h"          // _PyObject_CallNoArgs()
+#include "pycore_tape.h"          // _PyTape_MarkCodeFd()
 #include "pycore_runtime.h"       // _PyRuntime
 #include "pycore_unicodeobject.h" // _PyUnicode_AsUTF8String()
 
@@ -508,6 +509,11 @@ PyFile_OpenCodeObject(PyObject *path)
         return NULL;
     }
 
+    /* Opening a file *as code* is not the program's behavior -- it is how the
+     * program gets loaded. Keep the open (and the stat, and the seeks) off the
+     * tape, then tag the descriptor so its reads stay off too. */
+    _PyTape_PushImport();
+
     Py_OpenCodeHookFunction hook = _PyRuntime.open_code_hook;
     if (hook) {
         f = hook(path, _PyRuntime.open_code_userdata);
@@ -516,6 +522,34 @@ PyFile_OpenCodeObject(PyObject *path)
         if (open) {
             f = PyObject_CallFunction(open, "Os", path, "rb");
             Py_DECREF(open);
+        }
+    }
+
+    _PyTape_PopImport();
+
+    /* Code is not an effect.
+     *
+     * This function is how importlib opens a module -- source and bytecode
+     * alike (Lib/importlib/_bootstrap_external.py, FileLoader.get_data). A
+     * trivial script pulls ~700KB of .py/.pyc through here, and taping that
+     * would bury the program's own behavior in stdlib bytecode.
+     *
+     * So tag the descriptor and let _Py_read skip it. The replay guarantee
+     * becomes "same interpreter, same stdlib, same program" -- which is exactly
+     * what it already was for the Ruby port (whose stdlib is compiled into the
+     * binary) and for Watt (whose tape stores an assembly hash and recompiles
+     * from the stored package). */
+    if (f != NULL) {
+        PyObject *fd_obj = PyObject_CallMethod(f, "fileno", NULL);
+        if (fd_obj != NULL) {
+            long fd = PyLong_AsLong(fd_obj);
+            if (fd >= 0) {
+                _PyTape_MarkCodeFd((int)fd);
+            }
+            Py_DECREF(fd_obj);
+        }
+        else {
+            PyErr_Clear();
         }
     }
 

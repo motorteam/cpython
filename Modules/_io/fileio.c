@@ -2,6 +2,7 @@
 
 #include "Python.h"
 #include "pycore_fileutils.h"     // _Py_BEGIN_SUPPRESS_IPH
+#include "pycore_tape.h"          // _PyTape_Open()
 #include "pycore_object.h"        // _PyObject_GC_UNTRACK()
 #include "pycore_pyerrors.h"      // _PyErr_ChainExceptions1()
 #include "pycore_weakref.h"       // FT_CLEAR_WEAKREFS()
@@ -129,7 +130,7 @@ internal_close(fileio *self)
         /* fd is accessible and someone else may have closed it */
         Py_BEGIN_ALLOW_THREADS
         _Py_BEGIN_SUPPRESS_IPH
-        err = close(fd);
+        err = _PyTape_Close(fd);
         if (err < 0)
             save_errno = errno;
         _Py_END_SUPPRESS_IPH
@@ -415,7 +416,7 @@ _io_FileIO___init___impl(fileio *self, PyObject *nameobj, const char *mode,
 #ifdef MS_WINDOWS
                 self->fd = _wopen(widename, flags, 0666);
 #else
-                self->fd = open(name, flags, 0666);
+                self->fd = _PyTape_Open(name, flags, 0666);
 #endif
                 Py_END_ALLOW_THREADS
             } while (self->fd < 0 && errno == EINTR &&
@@ -797,7 +798,7 @@ _io_FileIO_readall_impl(fileio *self, PyTypeObject *cls)
 #ifdef MS_WINDOWS
             pos = _lseeki64(self->fd, 0L, SEEK_CUR);
 #else
-            pos = lseek(self->fd, 0L, SEEK_CUR);
+            pos = _PyTape_Lseek(self->fd, 0L, SEEK_CUR);
 #endif
             _Py_END_SUPPRESS_IPH
             Py_END_ALLOW_THREADS
@@ -994,7 +995,7 @@ portable_lseek(fileio *self, PyObject *posobj, int whence, bool suppress_pipe_er
 #ifdef MS_WINDOWS
     res = _lseeki64(fd, pos, whence);
 #else
-    res = lseek(fd, pos, whence);
+    res = _PyTape_Lseek(fd, pos, whence);
 #endif
     _Py_END_SUPPRESS_IPH
     Py_END_ALLOW_THREADS
@@ -1229,7 +1230,7 @@ _io_FileIO_isatty_impl(fileio *self)
         return err_closed();
     Py_BEGIN_ALLOW_THREADS
     _Py_BEGIN_SUPPRESS_IPH
-    res = isatty(self->fd);
+    res = _PyTape_Isatty(self->fd);
     _Py_END_SUPPRESS_IPH
     Py_END_ALLOW_THREADS
     return PyBool_FromLong(res);

@@ -2,6 +2,7 @@
 #include "pycore_initconfig.h"    // _PyStatus_ERR
 #include "pycore_pystate.h"       // _Py_AssertHoldsTstate()
 #include "pycore_runtime.h"       // _PyRuntime
+#include "pycore_tape.h"          // _PyTape_RecordClock()
 #include "pycore_time.h"          // export _PyLong_FromTime_t()
 
 #include <time.h>                 // gmtime_r()
@@ -997,7 +998,16 @@ py_get_system_clock(PyTime_t *tp, _Py_clock_info_t *info, int raise_exc)
     if (HAVE_CLOCK_GETTIME_RUNTIME) {
 #endif
 
-    err = clock_gettime(CLOCK_REALTIME, &ts);
+    if (_PyTape_Replaying()) {
+        _PyTape_ReplayClock(PY_TAPE_CLOCK_REALTIME, &ts);
+        err = 0;
+    }
+    else {
+        err = clock_gettime(CLOCK_REALTIME, &ts);
+        if (!err && _PyTape_Recording()) {
+            _PyTape_RecordClock(PY_TAPE_CLOCK_REALTIME, &ts);
+        }
+    }
     if (err) {
         if (raise_exc) {
             PyErr_SetFromErrno(PyExc_OSError);
@@ -1269,6 +1279,26 @@ py_get_monotonic_clock(PyTime_t *tp, _Py_clock_info_t *info, int raise_exc)
         info->resolution = res.tv_sec + res.tv_nsec * 1e-9;
     }
 #endif
+
+    /* Serve the monotonic clock from the tape.
+     *
+     * Applied here, after the platform paths have converged on *tp, rather than
+     * at each of the four of them (mach_absolute_time, clock_gettime, the
+     * Windows perf counter...). On replay the underlying clock read above still
+     * runs, but its result is discarded: reading a clock has no observable
+     * effect, and the program only ever sees the taped value. */
+    if (_PyTape_ACTIVE()) {
+        struct timespec mono;
+        mono.tv_sec  = (time_t)(*tp / 1000000000);
+        mono.tv_nsec = (long)(*tp % 1000000000);
+        if (_PyTape_Replaying()) {
+            _PyTape_ReplayClock(PY_TAPE_CLOCK_MONOTONIC, &mono);
+            *tp = (PyTime_t)mono.tv_sec * 1000000000 + mono.tv_nsec;
+        }
+        else if (_PyTape_Recording()) {
+            _PyTape_RecordClock(PY_TAPE_CLOCK_MONOTONIC, &mono);
+        }
+    }
     return 0;
 }
 

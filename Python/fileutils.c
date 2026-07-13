@@ -3,6 +3,7 @@
 #include "pycore_runtime.h"       // _PyRuntime
 #include "pycore_pystate.h"       // _Py_AssertHoldsTstate()
 #include "pycore_unicodeobject.h" // _Py_MAX_UNICODE
+#include "pycore_tape.h"           // _PyTape_RecordRead()
 #include "osdefs.h"               // SEP
 
 #include <stdlib.h>               // mbstowcs()
@@ -1282,7 +1283,10 @@ _Py_fstat_noraise(int fd, struct _Py_stat_struct *status)
     _Py_attribute_data_to_stat(&info, 0, &basicInfo, pIdInfo, status);
     return 0;
 #else
-    return fstat(fd, status);
+    /* Not merely a stat: st_blksize from here becomes the BufferedWriter's
+     * buffer size (Modules/_io/_iomodule.c), so an unrecorded fstat reshapes the
+     * *sequence* of write(2) calls even when the byte stream is identical. */
+    return _PyTape_Fstat(fd, status);
 #endif
 }
 
@@ -1878,6 +1882,13 @@ _Py_read(int fd, void *buf, size_t count)
         count = _PY_READ_MAX;
     }
 
+    /* Reads of *code* stay off the tape: importlib pulls ~700KB of .py/.pyc
+     * through here for even a trivial script, which would drown the program's
+     * own behavior in stdlib bytecode. See _PyTape_MarkCodeFd. */
+    if (_PyTape_Replaying() && !_PyTape_IsCodeFd(fd)) {
+        return _PyTape_ReplayRead(fd, buf, count);
+    }
+
     _Py_BEGIN_SUPPRESS_IPH
     do {
         Py_BEGIN_ALLOW_THREADS
@@ -1916,6 +1927,10 @@ _Py_read(int fd, void *buf, size_t count)
         return -1;
     }
 
+    if (_PyTape_Recording() && !_PyTape_IsCodeFd(fd)) {
+        _PyTape_RecordRead(fd, buf, count, n);
+    }
+
     return n;
 }
 
@@ -1949,6 +1964,14 @@ _Py_write_impl(int fd, const void *buf, size_t count, int gil_held)
 #endif
     if (count > _PY_WRITE_MAX) {
         count = _PY_WRITE_MAX;
+    }
+
+    /* Replay never re-performs the effect: the bytes go nowhere. The write is
+     * still checked against what was recorded -- it is the one effect where the
+     * program hands us its own output, so a divergence in what it *computed* is
+     * visible here and nowhere else. */
+    if (_PyTape_Replaying()) {
+        return _PyTape_ReplayWrite(fd, buf, count);
     }
 
     if (gil_held) {
@@ -2015,6 +2038,10 @@ _Py_write_impl(int fd, const void *buf, size_t count, int gil_held)
             PyErr_SetFromErrno(PyExc_OSError);
         errno = err;
         return -1;
+    }
+
+    if (_PyTape_Recording()) {
+        _PyTape_RecordWrite(fd, buf, count, n);
     }
 
     return n;
