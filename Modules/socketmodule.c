@@ -107,6 +107,7 @@ Local naming conventions:
 
 #include "Python.h"
 #include "pycore_capsule.h"       // _PyCapsule_SetTraverse()
+#include "pycore_tape.h"           // _PyTape_Connect()
 #include "pycore_fileutils.h"     // _Py_set_inheritable()
 #include "pycore_moduleobject.h"  // _PyModule_GetState
 #include "pycore_object.h"        // _PyObject_VisitType()
@@ -1196,7 +1197,7 @@ setipaddr(socket_state *state, const char *name, struct sockaddr *addr_ret,
         hints.ai_socktype = SOCK_DGRAM;         /*dummy*/
         hints.ai_flags = AI_PASSIVE;
         Py_BEGIN_ALLOW_THREADS
-        error = getaddrinfo(NULL, "0", &hints, &res);
+        error = _PyTape_Getaddrinfo(NULL, "0", &hints, &res);
         Py_END_ALLOW_THREADS
         /* We assume that those thread-unsafe getaddrinfo() versions
            *are* safe regarding their return value, ie. that a
@@ -1217,13 +1218,13 @@ setipaddr(socket_state *state, const char *name, struct sockaddr *addr_ret,
             break;
 #endif
         default:
-            freeaddrinfo(res);
+            _PyTape_Freeaddrinfo(res);
             PyErr_SetString(PyExc_OSError,
                 "unsupported address family");
             return -1;
         }
         if (res->ai_next) {
-            freeaddrinfo(res);
+            _PyTape_Freeaddrinfo(res);
             PyErr_SetString(PyExc_OSError,
                 "wildcard resolved to multiple address");
             return -1;
@@ -1231,7 +1232,7 @@ setipaddr(socket_state *state, const char *name, struct sockaddr *addr_ret,
         if (res->ai_addrlen < addr_ret_size)
             addr_ret_size = res->ai_addrlen;
         memcpy(addr_ret, res->ai_addr, addr_ret_size);
-        freeaddrinfo(res);
+        _PyTape_Freeaddrinfo(res);
         return siz;
     }
     /* special-case broadcast - inet_addr() below can return INADDR_NONE for
@@ -1303,13 +1304,13 @@ setipaddr(socket_state *state, const char *name, struct sockaddr *addr_ret,
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = af;
     Py_BEGIN_ALLOW_THREADS
-    error = getaddrinfo(name, NULL, &hints, &res);
+    error = _PyTape_Getaddrinfo(name, NULL, &hints, &res);
 #if defined(__digital__) && defined(__unix__)
     if (error == EAI_NONAME && af == AF_UNSPEC) {
         /* On Tru64 V5.1, numeric-to-addr conversion fails
            if no address family is given. Assume IPv4 for now.*/
         hints.ai_family = AF_INET;
-        error = getaddrinfo(name, NULL, &hints, &res);
+        error = _PyTape_Getaddrinfo(name, NULL, &hints, &res);
     }
 #endif
     Py_END_ALLOW_THREADS
@@ -1321,7 +1322,7 @@ setipaddr(socket_state *state, const char *name, struct sockaddr *addr_ret,
     if (res->ai_addrlen < addr_ret_size)
         addr_ret_size = res->ai_addrlen;
     memcpy((char *) addr_ret, res->ai_addr, addr_ret_size);
-    freeaddrinfo(res);
+    _PyTape_Freeaddrinfo(res);
     switch (addr_ret->sa_family) {
     case AF_INET:
         return 4;
@@ -3680,7 +3681,7 @@ internal_connect(PySocketSockObject *s, struct sockaddr *addr, int addrlen,
     int res, err, wait_connect;
 
     Py_BEGIN_ALLOW_THREADS
-    res = connect(get_sock_fd(s), addr, addrlen);
+    res = _PyTape_Connect(get_sock_fd(s), addr, addrlen);
     Py_END_ALLOW_THREADS
 
     if (!res) {
@@ -3942,9 +3943,9 @@ sock_recv_impl(PySocketSockObject *s, void *data)
 #ifdef MS_WINDOWS
     if (ctx->len > INT_MAX)
         ctx->len = INT_MAX;
-    ctx->result = recv(get_sock_fd(s), ctx->cbuf, (int)ctx->len, ctx->flags);
+    ctx->result = _PyTape_Recv(get_sock_fd(s), ctx->cbuf, (int)ctx->len, ctx->flags);
 #else
-    ctx->result = recv(get_sock_fd(s), ctx->cbuf, ctx->len, ctx->flags);
+    ctx->result = _PyTape_Recv(get_sock_fd(s), ctx->cbuf, ctx->len, ctx->flags);
 #endif
     return (ctx->result >= 0);
 }
@@ -4622,9 +4623,9 @@ sock_send_impl(PySocketSockObject *s, void *data)
 #ifdef MS_WINDOWS
     if (ctx->len > INT_MAX)
         ctx->len = INT_MAX;
-    ctx->result = send(get_sock_fd(s), ctx->buf, (int)ctx->len, ctx->flags);
+    ctx->result = _PyTape_Send(get_sock_fd(s), ctx->buf, (int)ctx->len, ctx->flags);
 #else
-    ctx->result = send(get_sock_fd(s), ctx->buf, ctx->len, ctx->flags);
+    ctx->result = _PyTape_Send(get_sock_fd(s), ctx->buf, ctx->len, ctx->flags);
 #endif
     return (ctx->result >= 0);
 }
@@ -5802,7 +5803,7 @@ sock_initobj_impl(PySocketSockObject *self, int family, int type, int proto,
         Py_BEGIN_ALLOW_THREADS
 #ifdef SOCK_CLOEXEC
         if (_Py_atomic_load_int_relaxed(&sock_cloexec_works) != 0) {
-            fd = socket(family, type | SOCK_CLOEXEC, proto);
+            fd = _PyTape_Socket(family, type | SOCK_CLOEXEC, proto);
             if (_Py_atomic_load_int_relaxed(&sock_cloexec_works) == -1) {
                 if (fd >= 0) {
                     _Py_atomic_store_int_relaxed(&sock_cloexec_works, 1);
@@ -5811,7 +5812,7 @@ sock_initobj_impl(PySocketSockObject *self, int family, int type, int proto,
                 else if (errno == EINVAL) {
                     /* Linux older than 2.6.27 does not support SOCK_CLOEXEC */
                     _Py_atomic_store_int_relaxed(&sock_cloexec_works, 0);
-                    fd = socket(family, type, proto);
+                    fd = _PyTape_Socket(family, type, proto);
                 }
             }
         }
@@ -6997,7 +6998,7 @@ socket_getaddrinfo(PyObject *self, PyObject *args, PyObject* kwargs)
     hints.ai_protocol = protocol;
     hints.ai_flags = flags;
     Py_BEGIN_ALLOW_THREADS
-    error = getaddrinfo(hptr, pptr, &hints, &res0);
+    error = _PyTape_Getaddrinfo(hptr, pptr, &hints, &res0);
     Py_END_ALLOW_THREADS
     if (error) {
         res0 = NULL;  // gh-100795
@@ -7032,14 +7033,14 @@ socket_getaddrinfo(PyObject *self, PyObject *args, PyObject* kwargs)
     Py_XDECREF(idna);
     Py_XDECREF(pstr);
     if (res0)
-        freeaddrinfo(res0);
+        _PyTape_Freeaddrinfo(res0);
     return all;
  err:
     Py_XDECREF(all);
     Py_XDECREF(idna);
     Py_XDECREF(pstr);
     if (res0)
-        freeaddrinfo(res0);
+        _PyTape_Freeaddrinfo(res0);
     return (PyObject *)NULL;
 }
 
@@ -7097,7 +7098,7 @@ socket_getnameinfo(PyObject *self, PyObject *args)
     hints.ai_socktype = SOCK_DGRAM;     /* make numeric port happy */
     hints.ai_flags = AI_NUMERICHOST;    /* don't do any name resolution */
     Py_BEGIN_ALLOW_THREADS
-    error = getaddrinfo(hostp, pbuf, &hints, &res);
+    error = _PyTape_Getaddrinfo(hostp, pbuf, &hints, &res);
     Py_END_ALLOW_THREADS
     if (error) {
         res = NULL;  // gh-100795
@@ -7148,7 +7149,7 @@ socket_getnameinfo(PyObject *self, PyObject *args)
 
 fail:
     if (res)
-        freeaddrinfo(res);
+        _PyTape_Freeaddrinfo(res);
     return ret;
 }
 

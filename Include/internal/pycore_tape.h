@@ -59,6 +59,13 @@ enum _PyTapeEffect {
     PY_TAPE_FS_CLOSEDIR     = 16,
     /* The environment, snapshotted once when the tape is armed. */
     PY_TAPE_ENV_SNAPSHOT    = 17,
+    /* Network. DNS is the big one: getaddrinfo depends on the resolver, the
+     * network, and the day. */
+    PY_TAPE_NET_GETADDRINFO = 18,
+    PY_TAPE_NET_SOCKET      = 19,
+    PY_TAPE_NET_CONNECT     = 20,
+    PY_TAPE_NET_SEND        = 21,
+    PY_TAPE_NET_RECV        = 22,
     PY_TAPE_EFFECT_MAX
 };
 
@@ -69,8 +76,8 @@ enum _PyTapeAction {
     PY_TAPE_ACTION_RESUME = 2
 };
 
-extern int _PyTape_Recording(void);
-extern int _PyTape_Replaying(void);
+PyAPI_FUNC(int) _PyTape_Recording(void);
+PyAPI_FUNC(int) _PyTape_Replaying(void);
 
 /*
  * As above, but ignoring the import pause.
@@ -92,8 +99,8 @@ extern int _PyTape_Replaying(void);
  *     interpreter loading it. (Reads of *code* are still excluded, by the code-fd
  *     tag, which is the right mechanism for that.)
  */
-extern int _PyTape_RecordingRaw(void);
-extern int _PyTape_ReplayingRaw(void);
+PyAPI_FUNC(int) _PyTape_RecordingRaw(void);
+PyAPI_FUNC(int) _PyTape_ReplayingRaw(void);
 
 /* True if a tape is active at all. Chokepoints test this first, so an untaped
  * run pays one predictable branch and nothing else. */
@@ -162,6 +169,28 @@ extern int _PyTape_Closedir(DIR *dirp);
  */
 extern void _PyTape_RecordEnv(const char *blob, size_t len);
 extern const char *_PyTape_ReplayEnv(size_t *len);
+
+/* ---- Network: drop-in wrappers -------------------------------------------
+ *
+ * On replay _PyTape_Socket creates a *real* socket -- unconnected, so it does no
+ * network IO -- and hands that back. Creating a socket is inert; it is connect,
+ * send and recv that touch the world, and those are served from the tape. A real
+ * descriptor means setsockopt, fcntl and close all keep working, exactly as the
+ * /dev/null fd does for files.
+ *
+ * getaddrinfo's result is a malloc'd linked list, so replay rebuilds it and
+ * _PyTape_Freeaddrinfo frees *our* nodes rather than handing them to libc.
+ */
+#include <netdb.h>
+#include <sys/socket.h>
+
+PyAPI_FUNC(int)  _PyTape_Getaddrinfo(const char *node, const char *service,
+                                const struct addrinfo *hints, struct addrinfo **res);
+PyAPI_FUNC(void) _PyTape_Freeaddrinfo(struct addrinfo *res);
+PyAPI_FUNC(int)  _PyTape_Socket(int domain, int type, int protocol);
+PyAPI_FUNC(int)  _PyTape_Connect(int fd, const struct sockaddr *addr, socklen_t len);
+PyAPI_FUNC(Py_ssize_t) _PyTape_Send(int fd, const void *buf, size_t len, int flags);
+PyAPI_FUNC(Py_ssize_t) _PyTape_Recv(int fd, void *buf, size_t len, int flags);
 
 /*
  * Imports are a runtime effect in Python, unlike Ruby (whose stdlib is compiled

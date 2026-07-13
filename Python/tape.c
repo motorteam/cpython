@@ -57,6 +57,11 @@ static const char *const tape_effect_fqn[] = {
     "fs.readdir",
     "fs.closedir",
     "env.snapshot",
+    "net.getaddrinfo",
+    "net.socket",
+    "net.connect",
+    "net.send",
+    "net.recv",
 };
 
 /* Effect signatures, for the Signature column of --tape-inspect. Python is
@@ -82,6 +87,11 @@ static const char *const tape_effect_sig[] = {
     "() -> [[byte]]",               /* fs.readdir  -- scatter: the entry name */
     "() -> int",                    /* fs.closedir */
     "() -> [[byte]]",               /* env.snapshot -- scatter: the whole environ */
+    "([[byte]], [[byte]]) -> int",  /* net.getaddrinfo -- gather: host; scatter: the addrinfo list */
+    "(int, int, int) -> int",       /* net.socket */
+    "(int, [[byte]]) -> int",       /* net.connect -- gather: the sockaddr */
+    "(int, [[byte]]) -> int",       /* net.send    -- gather: the bytes sent */
+    "(int, [[byte]]) -> int",       /* net.recv    -- scatter: the bytes received */
 };
 
 /* ---- Growable byte buffer ------------------------------------------------ */
@@ -1011,6 +1021,259 @@ _PyTape_Closedir(DIR *dirp)
     return ret;
 }
 
+/* ---- Effect: network ------------------------------------------------------- */
+
+#include <netdb.h>
+#include <sys/socket.h>
+
+/*
+ * An addrinfo list, flattened. Serialized as:
+ *
+ *   u32 count
+ *   per node:  u32 flags, family, socktype, protocol, addrlen
+ *              addrlen bytes of sockaddr
+ *              u32 canonname_len, then that many bytes
+ */
+static void
+pack_addrinfo(tape_buf *out, const struct addrinfo *res)
+{
+    uint32_t count = 0;
+    for (const struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        count++;
+    }
+    put_u32(out, count);
+
+    for (const struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        put_u32(out, (uint32_t)ai->ai_flags);
+        put_u32(out, (uint32_t)ai->ai_family);
+        put_u32(out, (uint32_t)ai->ai_socktype);
+        put_u32(out, (uint32_t)ai->ai_protocol);
+        put_u32(out, (uint32_t)ai->ai_addrlen);
+        buf_push(out, ai->ai_addr, ai->ai_addrlen);
+
+        size_t cn = ai->ai_canonname ? strlen(ai->ai_canonname) : 0;
+        put_u32(out, (uint32_t)cn);
+        buf_push(out, ai->ai_canonname, cn);
+    }
+}
+
+static struct addrinfo *
+unpack_addrinfo(const uint8_t *p, size_t len)
+{
+    if (len < 4) {
+        return NULL;
+    }
+    uint32_t count = get_u32(p);
+    p += 4;
+
+    struct addrinfo *head = NULL, **tail = &head;
+    for (uint32_t i = 0; i < count; i++) {
+        struct addrinfo *ai = PyMem_RawCalloc(1, sizeof(*ai));
+        if (ai == NULL) {
+            Py_FatalError("tape: out of memory");
+        }
+        ai->ai_flags    = (int)get_u32(p); p += 4;
+        ai->ai_family   = (int)get_u32(p); p += 4;
+        ai->ai_socktype = (int)get_u32(p); p += 4;
+        ai->ai_protocol = (int)get_u32(p); p += 4;
+        socklen_t alen  = (socklen_t)get_u32(p); p += 4;
+
+        ai->ai_addrlen = alen;
+        ai->ai_addr = PyMem_RawMalloc(alen ? alen : 1);
+        if (ai->ai_addr == NULL) {
+            Py_FatalError("tape: out of memory");
+        }
+        memcpy(ai->ai_addr, p, alen);
+        p += alen;
+
+        uint32_t cn = get_u32(p); p += 4;
+        if (cn > 0) {
+            ai->ai_canonname = PyMem_RawMalloc(cn + 1);
+            if (ai->ai_canonname == NULL) {
+                Py_FatalError("tape: out of memory");
+            }
+            memcpy(ai->ai_canonname, p, cn);
+            ai->ai_canonname[cn] = '\0';
+            p += cn;
+        }
+        *tail = ai;
+        tail = &ai->ai_next;
+    }
+    return head;
+}
+
+int
+_PyTape_Getaddrinfo(const char *node, const char *service,
+                    const struct addrinfo *hints, struct addrinfo **res)
+{
+    if (_PyTape_Replaying()) {
+        const tape_entry *e = tape_next(PY_TAPE_NET_GETADDRINFO);
+        if (node != NULL) {
+            check_path_diverged(e, node);   /* resolving a different host is a divergence */
+        }
+        const tape_iov *iov = entry_find_iov(e, 1);
+        *res = iov ? unpack_addrinfo(iov->bytes.ptr, iov->bytes.len) : NULL;
+        return (int)take_result(e);
+    }
+
+    int ret = getaddrinfo(node, service, hints, res);
+
+    if (_PyTape_Recording()) {
+        tape_entry *e = entry_begin(PY_TAPE_NET_GETADDRINFO);
+        if (e != NULL) {
+            if (node != NULL) {
+                entry_iov(e, 0, node, strlen(node));
+            }
+            if (ret == 0 && *res != NULL) {
+                tape_buf packed = {0};
+                pack_addrinfo(&packed, *res);
+                entry_iov(e, 1, packed.ptr, packed.len);
+                buf_free(&packed);
+            }
+            put_result(e, ret, 0);   /* getaddrinfo returns its own error code */
+            entry_commit(e);
+        }
+    }
+    return ret;
+}
+
+void
+_PyTape_Freeaddrinfo(struct addrinfo *res)
+{
+    if (!_PyTape_Replaying()) {
+        freeaddrinfo(res);
+        return;
+    }
+    /* These nodes came from unpack_addrinfo, not from libc. */
+    while (res != NULL) {
+        struct addrinfo *next = res->ai_next;
+        PyMem_RawFree(res->ai_addr);
+        PyMem_RawFree(res->ai_canonname);
+        PyMem_RawFree(res);
+        res = next;
+    }
+}
+
+int
+_PyTape_Socket(int domain, int type, int protocol)
+{
+    if (_PyTape_Replaying()) {
+        const tape_entry *e = tape_next(PY_TAPE_NET_SOCKET);
+        int64_t ret = take_result(e);
+        if (ret < 0) {
+            return (int)ret;
+        }
+        /* A real, unconnected socket: creating one touches no network, and it
+         * keeps setsockopt/fcntl/close working. connect/send/recv are served
+         * from the tape, so it is never used. */
+        int real = socket(domain, type, protocol);
+        if (real < 0) {
+            tape_diverged("replay could not create a socket: %s", strerror(errno));
+        }
+        return real;
+    }
+
+    int fd = socket(domain, type, protocol);
+    int err = errno;
+
+    if (_PyTape_Recording()) {
+        tape_entry *e = entry_begin(PY_TAPE_NET_SOCKET);
+        if (e != NULL) {
+            put_u32(&e->args, (uint32_t)domain);
+            put_u32(&e->args, (uint32_t)type);
+            put_u32(&e->args, (uint32_t)protocol);
+            put_result(e, fd, err);
+            entry_commit(e);
+        }
+    }
+    errno = err;
+    return fd;
+}
+
+int
+_PyTape_Connect(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    if (_PyTape_Replaying()) {
+        return (int)take_result(tape_next(PY_TAPE_NET_CONNECT));
+    }
+
+    int ret = connect(fd, addr, len);
+    int err = errno;
+
+    if (_PyTape_Recording()) {
+        tape_entry *e = entry_begin(PY_TAPE_NET_CONNECT);
+        if (e != NULL) {
+            put_u32(&e->args, (uint32_t)fd);
+            entry_iov(e, 1, addr, len);
+            put_result(e, ret, err);
+            entry_commit(e);
+        }
+    }
+    errno = err;
+    return ret;
+}
+
+Py_ssize_t
+_PyTape_Send(int fd, const void *buf, size_t len, int flags)
+{
+    if (_PyTape_Replaying()) {
+        const tape_entry *e = tape_next(PY_TAPE_NET_SEND);
+        check_write_diverged(e, buf, len);   /* the bytes we send are our output */
+        return (Py_ssize_t)take_result(e);
+    }
+
+    ssize_t ret = send(fd, buf, len, flags);
+    int err = errno;
+
+    if (_PyTape_Recording()) {
+        tape_entry *e = entry_begin(PY_TAPE_NET_SEND);
+        if (e != NULL) {
+            put_u32(&e->args, (uint32_t)fd);
+            put_u32(&e->args, (uint32_t)len);
+            if (ret > 0) {
+                entry_iov(e, 1, buf, (size_t)ret);   /* the bytes actually accepted */
+            }
+            put_result(e, ret, err);
+            entry_commit(e);
+        }
+    }
+    errno = err;
+    return ret;
+}
+
+Py_ssize_t
+_PyTape_Recv(int fd, void *buf, size_t len, int flags)
+{
+    if (_PyTape_Replaying()) {
+        const tape_entry *e = tape_next(PY_TAPE_NET_RECV);
+        Py_ssize_t ret = (Py_ssize_t)take_result(e);
+        const tape_iov *iov = entry_find_iov(e, 1);
+        if (iov != NULL && ret > 0) {
+            size_t n = iov->bytes.len < len ? iov->bytes.len : len;
+            memcpy(buf, iov->bytes.ptr, n);
+        }
+        return ret;
+    }
+
+    ssize_t ret = recv(fd, buf, len, flags);
+    int err = errno;
+
+    if (_PyTape_Recording()) {
+        tape_entry *e = entry_begin(PY_TAPE_NET_RECV);
+        if (e != NULL) {
+            put_u32(&e->args, (uint32_t)fd);
+            put_u32(&e->args, (uint32_t)len);
+            if (ret > 0) {
+                entry_iov(e, 1, buf, (size_t)ret);   /* scatter: the filled prefix */
+            }
+            put_result(e, ret, err);
+            entry_commit(e);
+        }
+    }
+    errno = err;
+    return ret;
+}
+
 /* ---- Effect: the environment ---------------------------------------------- */
 
 void
@@ -1400,7 +1663,8 @@ path_effect_p(int func_index)
     return func_index == PY_TAPE_FS_OPEN
         || func_index == PY_TAPE_FS_STAT
         || func_index == PY_TAPE_FS_LSTAT
-        || func_index == PY_TAPE_FS_OPENDIR;
+        || func_index == PY_TAPE_FS_OPENDIR
+        || func_index == PY_TAPE_NET_GETADDRINFO;
 }
 
 static void
@@ -1419,6 +1683,9 @@ render_args(tape_buf *out, const tape_entry *e)
       case PY_TAPE_FS_FSTAT:
       case PY_TAPE_FS_ISATTY:
       case PY_TAPE_FS_LSEEK:
+      case PY_TAPE_NET_CONNECT:
+      case PY_TAPE_NET_SEND:
+      case PY_TAPE_NET_RECV:
         if (e->args.len >= 4) {
             sb_printf(out, "%u", (unsigned)get_u32(a));
         }
