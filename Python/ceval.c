@@ -2,6 +2,7 @@
 
 #include "ceval.h"
 #include "pycore_long.h"
+#include "pycore_tape_view.h"     // _PyTapeView_SetCResult()
 
 int
 Py_GetRecursionLimit(void)
@@ -779,6 +780,9 @@ _Py_VectorCallInstrumentation_StackRefSteal(
                 frame, this_instr, callable_o, arg);
         }
         else {
+            /* C_RETURN carries the callable, not the result. Hand the result to
+             * the tape viewer directly -- see _PyTapeView_SetCResult. */
+            _PyTapeView_SetCResult(res);
             int err = _Py_call_instrumentation_2args(
                 tstate, PY_MONITORING_EVENT_C_RETURN,
                 frame, this_instr, callable_o, arg);

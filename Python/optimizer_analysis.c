@@ -14,6 +14,7 @@
 #include "Python.h"
 #include "opcode.h"
 #include "pycore_dict.h"
+#include "pycore_tape_view.h"   // _PyTapeView_SetCResult()
 #include "pycore_interp.h"
 #include "pycore_opcode_metadata.h"
 #include "pycore_opcode_utils.h"

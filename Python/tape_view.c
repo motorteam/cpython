@@ -26,6 +26,7 @@
 #include "pycore_call.h"
 #include "pycore_cell.h"           // PyCell_GET
 #include "pycore_code.h"           // _PyLocals_GetKind
+#include "pycore_fileutils.h"      // _Py_EncodeLocaleRaw
 #include "pycore_frame.h"          // _PyInterpreterFrame
 #include "pycore_instruments.h"    // _PyMonitoring_RegisterCallback
 #include "pycore_interpframe.h"    // _PyFrame_GetCode
@@ -58,11 +59,21 @@ typedef struct {
     int *children;
     size_t n_children, cap_children;
 
-    char *label;     /* "Oracle.ask", "ask", "<module>" */
+    char *label;     /* "str.strip", "ask", "<module>" */
     char *args;      /* "prompt='\\nSpeak your name, mortal: '" */
     char *rv;        /* rendered return value; NULL while open */
+
+    /* The *call site*: where in the source this call was made from, to the
+     * column. Watt's viewer and the Ruby one both key on this -- it is what
+     * answers "where did this happen". Resolved through frozen modules. */
     char *file;
     int line;
+    int col;
+
+    /* For a Python callee, where it is *defined*. The source pane falls back to
+     * this when a call site is unavailable (e.g. the module frame itself). */
+    char *def_file;
+    int def_line;
 
     int depth;
     int is_c;
@@ -77,6 +88,24 @@ static struct {
     int enabled;
     int tracing;
     int in_hook;     /* re-entrancy guard */
+
+    /* The CALL event fires in the *caller's* frame, immediately before the
+     * callee's PY_START (or, for a C callee, before it runs). That is the only
+     * place the call site is available, so stash it here and let whichever
+     * enter_* runs next claim it. Nothing fires in between, so one slot is
+     * enough. */
+    char *pending_file;
+    int pending_line;
+    int pending_col;
+    int pending_valid;
+
+    /* The result of the C call that is about to fire C_RETURN. sys.monitoring
+     * hands the callback the *callable*, not the result (see _PyTapeView_SetCResult),
+     * so the eval loop stashes it here on the way past. */
+    PyObject *c_result;
+
+    /* Where the stdlib lives, for resolving "<frozen posixpath>" to real source. */
+    char *stdlib_dir;
 } view;
 
 /*
@@ -107,6 +136,112 @@ dupstr(const char *s)
     }
     memcpy(out, s, n);
     return out;
+}
+
+/* ---- Source locations ----------------------------------------------------- */
+
+/*
+ * Resolve a code object's filename to something a reader can actually open.
+ *
+ * Most of the stdlib is frozen into the binary, so co_filename reads
+ * "<frozen posixpath>" and the viewer's source pane has nothing to show. But the
+ * real source is right there in the stdlib directory -- the freeze is a build
+ * artifact, not a loss of information. Map "<frozen a.b.c>" back to
+ * "<stdlib>/a/b/c.py" when that file exists.
+ */
+static char *
+resolve_source(const char *file)
+{
+    if (file == NULL) {
+        return NULL;
+    }
+    const char *prefix = "<frozen ";
+    size_t plen = strlen(prefix);
+    size_t flen = strlen(file);
+
+    if (view.stdlib_dir == NULL || flen <= plen
+        || strncmp(file, prefix, plen) != 0 || file[flen - 1] != '>')
+    {
+        return dupstr(file);
+    }
+
+    char mod[256];
+    size_t n = flen - plen - 1;
+    if (n >= sizeof(mod)) {
+        return dupstr(file);
+    }
+    memcpy(mod, file + plen, n);
+    mod[n] = '\0';
+
+    for (size_t i = 0; i < n; i++) {
+        if (mod[i] == '.') {
+            mod[i] = '/';
+        }
+    }
+
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.py", view.stdlib_dir, mod);
+
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        return dupstr(path);
+    }
+    return dupstr(file);
+}
+
+/*
+ * Stash the call site from a CALL event.
+ *
+ * PyCode_Addr2Location gives line *and column* -- finer than Ruby's tracer,
+ * which only exposes the line. `offset` is the instruction offset the event
+ * carries; it is in code units, and Addr2Location wants a byte offset.
+ */
+static void
+stash_call_site(PyObject *code_obj, PyObject *offset_obj)
+{
+    view.pending_valid = 0;
+    PyMem_RawFree(view.pending_file);
+    view.pending_file = NULL;
+
+    if (!PyCode_Check(code_obj) || !PyLong_Check(offset_obj)) {
+        return;
+    }
+    PyCodeObject *co = (PyCodeObject *)code_obj;
+    int offset = (int)PyLong_AsLong(offset_obj);
+    if (offset < 0) {
+        PyErr_Clear();
+        return;
+    }
+
+    int line = -1, col = -1, end_line = -1, end_col = -1;
+    if (!PyCode_Addr2Location(co, offset, &line, &col, &end_line, &end_col)) {
+        PyErr_Clear();
+        return;
+    }
+
+    const char *file = PyUnicode_AsUTF8(co->co_filename);
+    if (file == NULL) {
+        PyErr_Clear();
+        return;
+    }
+    view.pending_file = resolve_source(file);
+    view.pending_line = line;
+    view.pending_col = col;
+    view.pending_valid = 1;
+}
+
+/* Hand the stashed call site to a node, and clear it. */
+static void
+claim_call_site(view_node *n)
+{
+    if (!view.pending_valid) {
+        return;
+    }
+    n->file = view.pending_file;   /* ownership moves to the node */
+    n->line = view.pending_line;
+    n->col = view.pending_col;
+    view.pending_file = NULL;
+    view.pending_valid = 0;
 }
 
 /* ---- Value formatting, without running a line of Python ------------------- */
@@ -309,16 +444,27 @@ enter_python(_PyInterpreterFrame *f)
     }
     n->label = dupstr(qn);
     n->args = capture_args(f);
+    n->line = -1;
+    n->col = -1;
 
+    /* Where this call was made from. */
+    claim_call_site(n);
+
+    /* And where the callee is defined -- the source pane falls back to this for
+     * a frame with no call site (the module frame itself). */
     if (co != NULL) {
         const char *file = PyUnicode_AsUTF8(co->co_filename);
         if (file == NULL) {
             PyErr_Clear();
         }
         else {
-            n->file = dupstr(file);
+            n->def_file = resolve_source(file);
         }
-        n->line = co->co_firstlineno;
+        n->def_line = co->co_firstlineno;
+        if (n->file == NULL && n->def_file != NULL) {
+            n->file = dupstr(n->def_file);
+            n->line = n->def_line;
+        }
     }
 
     view.open = id;
@@ -334,35 +480,48 @@ enter_c(PyObject *callable)
     n->depth = view.open < 0 ? 0 : view.nodes[view.open].depth + 1;
     n->is_c = 1;
 
-    /* Name it by switching on the concrete callable type. Reading tp_name /
-     * ml_name is C-level; asking for __qualname__ would be an attribute lookup,
-     * which can run Python -- and must not, inside a replay. */
-    const char *name = NULL;
-    if (PyCFunction_Check(callable)) {
-        name = ((PyCFunctionObject *)callable)->m_ml->ml_name;
+    /*
+     * Name it, qualified by owner where there is one: `str.strip`, not a bare
+     * `strip`; `Random.seed`, not `seed`. Ruby's tree reads `String#strip` and
+     * losing that made the Python tree much harder to follow.
+     *
+     * All of this is C-level field reading. Asking for __qualname__ would be an
+     * attribute lookup, which can run Python -- and must not, inside a replay.
+     */
+    char label[256];
+    if (Py_IS_TYPE(callable, &PyMethodDescr_Type)) {
+        PyMethodDescrObject *d = (PyMethodDescrObject *)callable;
+        snprintf(label, sizeof(label), "%s.%s",
+                 d->d_common.d_type ? d->d_common.d_type->tp_name : "?",
+                 d->d_method->ml_name);
     }
-    else if (Py_IS_TYPE(callable, &PyMethodDescr_Type)) {
-        name = ((PyMethodDescrObject *)callable)->d_method->ml_name;
+    else if (PyCFunction_Check(callable)) {
+        PyCFunctionObject *cf = (PyCFunctionObject *)callable;
+        PyObject *self = cf->m_self;
+        /* A builtin bound to a module (print, len) reads better unqualified;
+         * one bound to an object is a method, so name its type. */
+        if (self != NULL && !PyModule_Check(self)) {
+            snprintf(label, sizeof(label), "%s.%s",
+                     Py_TYPE(self)->tp_name, cf->m_ml->ml_name);
+        }
+        else {
+            snprintf(label, sizeof(label), "%s", cf->m_ml->ml_name);
+        }
     }
     else if (PyType_Check(callable)) {
-        name = ((PyTypeObject *)callable)->tp_name;
+        snprintf(label, sizeof(label), "%s", ((PyTypeObject *)callable)->tp_name);
     }
     else {
-        name = Py_TYPE(callable)->tp_name;
+        snprintf(label, sizeof(label), "%s", Py_TYPE(callable)->tp_name);
     }
-    n->label = dupstr(name ? name : "?");
+    n->label = dupstr(label);
 
-    /*
-     * A C call has no return value available to us.
-     *
-     * sys.monitoring's C_RETURN fires with (code, offset, callable, arg0) -- the
-     * *callable*, not the result (Python/bytecodes.c) -- and the legacy profile
-     * API does the same. Ruby's RUBY_EVENT_C_RETURN does carry the value, which
-     * is why the Ruby viewer can show `IO#write ↦ 26` and this one cannot.
-     * Getting it would mean patching bytecodes.c and regenerating the cases.
-     */
-    n->state = SPAN_RETURNED;
-    n->rv = NULL;
+    n->line = -1;
+    n->col = -1;
+    claim_call_site(n);
+
+    /* Left open: the C_RETURN event closes it, with the result the eval loop
+     * stashed on the way past (see _PyTapeView_SetCResult). */
     view.open = id;
 }
 
@@ -426,18 +585,44 @@ on_call(PyObject *self, PyObject *const *args, size_t nargsf, PyObject *kwnames)
     if (!VIEW_LIVE()) {
         Py_RETURN_NONE;
     }
-    /* CALL fires for Python callables too, but those get a PY_START of their own
-     * -- recording both would double every Python frame. Only C callables need
-     * this event, and they are the ones with no PY_START. */
-    if (PyVectorcall_NARGS(nargsf) >= 3) {
-        PyObject *callable = args[2];
-        if (!PyFunction_Check(callable) && !PyMethod_Check(callable)) {
-            view.in_hook = 1;
-            enter_c(callable);
-            view.in_hook = 0;
-        }
+    if (PyVectorcall_NARGS(nargsf) < 3) {
+        Py_RETURN_NONE;
     }
+    view.in_hook = 1;
+
+    /* CALL fires in the *caller's* frame -- the only place the call site is
+     * available. Stash it; the callee's enter_python or enter_c claims it. */
+    stash_call_site(args[0], args[1]);
+
+    /* CALL fires for Python callables too, but those get a PY_START of their own,
+     * and recording both would double every Python frame. Only C callables need a
+     * node here -- they are precisely the ones with no PY_START. */
+    PyObject *callable = args[2];
+    if (!PyFunction_Check(callable) && !PyMethod_Check(callable)) {
+        enter_c(callable);
+    }
+
+    view.in_hook = 0;
     Py_RETURN_NONE;
+}
+
+/*
+ * The result of the C call that is about to fire C_RETURN.
+ *
+ * sys.monitoring hands the C_RETURN callback the *callable*, not the result
+ * (Python/ceval.c, Python/bytecodes.c), and the legacy profile API does the
+ * same -- so neither can tell you what a builtin returned. Ruby's
+ * RUBY_EVENT_C_RETURN does carry the value, which is why its tree can show
+ * `IO#write ↦ 26`.
+ *
+ * Rather than change what C_RETURN means (legacy_tracing depends on the current
+ * payload), the eval loop hands the result to us directly, right before it fires
+ * the event. Three call sites, one per place CPython fires C_RETURN.
+ */
+void
+_PyTapeView_SetCResult(PyObject *res)
+{
+    view.c_result = res;
 }
 
 static PyObject *
@@ -447,7 +632,26 @@ on_c_return(PyObject *self, PyObject *const *args, size_t nargsf, PyObject *kwna
         Py_RETURN_NONE;
     }
     view.in_hook = 1;
-    exit_span(NULL);   /* no return value is available -- see enter_c */
+    exit_span(view.c_result);
+    view.c_result = NULL;
+    view.in_hook = 0;
+    Py_RETURN_NONE;
+}
+
+/* An exception unwound the span rather than a return closing it -- Watt's
+ * SpanState::Escaped, which the tree renders with a red ↗. */
+static PyObject *
+on_unwind(PyObject *self, PyObject *const *args, size_t nargsf, PyObject *kwnames)
+{
+    if (!VIEW_LIVE()) {
+        Py_RETURN_NONE;
+    }
+    view.in_hook = 1;
+    if (view.open >= 0) {
+        view.nodes[view.open].state = SPAN_ESCAPED;
+        view.open = view.nodes[view.open].parent;
+    }
+    view.c_result = NULL;
     view.in_hook = 0;
     Py_RETURN_NONE;
 }
@@ -506,6 +710,13 @@ _PyTapeView_Enable(void)
         interp->monitoring_tool_names[TAPE_TOOL_ID] = nm;
     }
 
+    /* Where the stdlib lives -- so "<frozen posixpath>" can be shown as real
+     * source rather than an empty pane. */
+    const PyConfig *config = _Py_GetConfig();
+    if (config->stdlib_dir != NULL) {
+        view.stdlib_dir = _Py_EncodeLocaleRaw(config->stdlib_dir, NULL);
+    }
+
     view.enabled = 1;
     view.tracing = 1;
 
@@ -518,7 +729,9 @@ _PyTapeView_Enable(void)
     if (register_event(PY_MONITORING_EVENT_PY_START, (vectorcallfunc)on_py_start) < 0 ||
         register_event(PY_MONITORING_EVENT_PY_RETURN, (vectorcallfunc)on_py_return) < 0 ||
         register_event(PY_MONITORING_EVENT_CALL, (vectorcallfunc)on_call) < 0 ||
-        register_event(PY_MONITORING_EVENT_C_RETURN, (vectorcallfunc)on_c_return) < 0)
+        register_event(PY_MONITORING_EVENT_C_RETURN, (vectorcallfunc)on_c_return) < 0 ||
+        register_event(PY_MONITORING_EVENT_C_RAISE, (vectorcallfunc)on_unwind) < 0 ||
+        register_event(PY_MONITORING_EVENT_PY_UNWIND, (vectorcallfunc)on_unwind) < 0)
     {
         PyErr_Print();
         view.enabled = view.tracing = 0;
@@ -532,7 +745,9 @@ _PyTapeView_Enable(void)
         (1 << PY_MONITORING_EVENT_PY_START) |
         (1 << PY_MONITORING_EVENT_PY_RETURN) |
         (1 << PY_MONITORING_EVENT_CALL) |
-        (1 << PY_MONITORING_EVENT_C_RETURN);
+        (1 << PY_MONITORING_EVENT_C_RETURN) |
+        (1 << PY_MONITORING_EVENT_C_RAISE) |
+        (1 << PY_MONITORING_EVENT_PY_UNWIND);
 
     if (_PyMonitoring_SetEvents(TAPE_TOOL_ID, events) < 0) {
         PyErr_Print();
@@ -603,7 +818,15 @@ rows_rebuild(void)
     }
 }
 
-/* `func(a=1, b=2) ↦ rv`, or ` ↗` for a span an exception unwound. */
+/* Just the basename: a full stdlib path eats the row. */
+static const char *
+short_file(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+/* `func(a=1, b=2) ↦ rv    file:line:col`, or ` ↗` for a span an exception unwound. */
 static void
 row_text(int id, char *out, size_t cap)
 {
@@ -618,10 +841,19 @@ row_text(int id, char *out, size_t cap)
         o += (size_t)snprintf(out + o, cap - o, "(%s)", n->args);
     }
     if (n->state == SPAN_ESCAPED) {
-        snprintf(out + o, cap - o, " ↗");
+        o += (size_t)snprintf(out + o, cap - o, " ↗");
     }
     else if (n->rv) {
-        snprintf(out + o, cap - o, " ↦ %s", n->rv);
+        o += (size_t)snprintf(out + o, cap - o, " ↦ %s", n->rv);
+    }
+    if (n->file != NULL && n->line > 0 && o < cap - 40) {
+        if (n->col > 0) {
+            snprintf(out + o, cap - o, "   %s:%d:%d",
+                     short_file(n->file), n->line, n->col);
+        }
+        else {
+            snprintf(out + o, cap - o, "   %s:%d", short_file(n->file), n->line);
+        }
     }
 }
 
@@ -691,9 +923,16 @@ draw_source(int id, int top, int height, int width)
     view_node *n = &view.nodes[id];
     int row = top;
 
-    printf("\x1b[%d;1H\x1b[7m %-*s\x1b[0m", row++, width - 1,
-           n->file ? n->file : "(no source)");
-    if (n->file == NULL || n->line < 1) {
+    char header[1024];
+    if (n->col > 0) {
+        snprintf(header, sizeof(header), "%s:%d:%d", n->file, n->line, n->col);
+    }
+    else {
+        snprintf(header, sizeof(header), "%s:%d", n->file, n->line);
+    }
+    printf("\x1b[%d;1H\x1b[7m %-*s\x1b[0m", row++, width - 1, header);
+
+    if (n->line < 1) {
         return row;
     }
 
@@ -865,12 +1104,14 @@ view_dump(void)
             printf(" ↦ %s", n->rv);
         }
         if (n->file && n->line > 0) {
-            if (color) {
-                printf("   \x1b[2m%s:%d\x1b[0m", n->file, n->line);
+            char loc[1024];
+            if (n->col > 0) {
+                snprintf(loc, sizeof(loc), "%s:%d:%d", n->file, n->line, n->col);
             }
             else {
-                printf("   %s:%d", n->file, n->line);
+                snprintf(loc, sizeof(loc), "%s:%d", n->file, n->line);
             }
+            printf(color ? "   \x1b[2m%s\x1b[0m" : "   %s", loc);
         }
         putchar('\n');
     }

@@ -8,6 +8,7 @@
 
 #include "Python.h"
 #include "pycore_abstract.h"      // _PyIndex_Check()
+#include "pycore_tape_view.h"     // _PyTapeView_SetCResult()
 #include "pycore_audit.h"         // _PySys_Audit()
 #include "pycore_backoff.h"
 #include "pycore_cell.h"          // PyCell_GetRef()
@@ -2726,6 +2727,7 @@ dummy_func(
                         frame, this_instr, global_super, arg);
                 }
                 else {
+                    _PyTapeView_SetCResult(super);
                     int err = _Py_call_instrumentation_2args(
                         tstate, PY_MONITORING_EVENT_C_RETURN,
                         frame, this_instr, global_super, arg);
@@ -5656,6 +5658,7 @@ dummy_func(
                             frame, this_instr, func, arg);
                     }
                     else {
+                        _PyTapeView_SetCResult(result_o);
                         int err = _Py_call_instrumentation_2args(
                             tstate, PY_MONITORING_EVENT_C_RETURN,
                             frame, this_instr, func, arg);

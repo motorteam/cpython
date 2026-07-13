@@ -3110,6 +3110,10 @@
                         else {
                             assert(stack_pointer == _PyFrame_GetStackPointer(frame));
                             _PyFrame_StackPointerValidate(frame);
+                            _PyTapeView_SetCResult(result_o);
+                            _PyFrame_StackPointerInvalidate(frame);
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
                             int err = _Py_call_instrumentation_2args(
                                 tstate, PY_MONITORING_EVENT_C_RETURN,
                                 frame, this_instr, func, arg);
@@ -7295,6 +7299,10 @@
                         else {
                             assert(stack_pointer == _PyFrame_GetStackPointer(frame));
                             _PyFrame_StackPointerValidate(frame);
+                            _PyTapeView_SetCResult(result_o);
+                            _PyFrame_StackPointerInvalidate(frame);
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
                             int err = _Py_call_instrumentation_2args(
                                 tstate, PY_MONITORING_EVENT_C_RETURN,
                                 frame, this_instr, func, arg);
@@ -7879,6 +7887,10 @@
                         _PyFrame_StackPointerInvalidate(frame);
                     }
                     else {
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        _PyTapeView_SetCResult(super);
+                        _PyFrame_StackPointerInvalidate(frame);
                         assert(stack_pointer == _PyFrame_GetStackPointer(frame));
                         _PyFrame_StackPointerValidate(frame);
                         int err = _Py_call_instrumentation_2args(
@@ -10476,6 +10488,10 @@
                         _PyFrame_StackPointerInvalidate(frame);
                     }
                     else {
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        _PyTapeView_SetCResult(super);
+                        _PyFrame_StackPointerInvalidate(frame);
                         assert(stack_pointer == _PyFrame_GetStackPointer(frame));
                         _PyFrame_StackPointerValidate(frame);
                         int err = _Py_call_instrumentation_2args(
